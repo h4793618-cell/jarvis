@@ -50,6 +50,26 @@ public class Jarvis implements ClientModInitializer {
 
     private boolean fly, bright, sprint, noFall, aura, step, jump, respawn, hunter, walking, spider;
     private KeyBinding menuKey;
+    private static final String[] COLOR_NAMES = {"Blue", "Purple", "Red", "Pink", "Green", "Orange"};
+    private static final int[] COLORS = {0xFF3FC8E4, 0xFF9B5DE5, 0xFFE5484D, 0xFFFF5FA2, 0xFF46C46E, 0xFFF59E42};
+    private static final Path COLOR_FILE =
+            FabricLoader.getInstance().getConfigDir().resolve("jarvis-color.txt");
+    private int color = savedColor();
+
+    private static int savedColor() {
+        try {
+            if (Files.exists(COLOR_FILE)) {
+                return Math.clamp(Integer.parseInt(Files.readString(COLOR_FILE).trim()), 0, COLORS.length - 1);
+            }
+        } catch (IOException | NumberFormatException e) {
+            System.err.println("Jarvis could not load the color: " + e.getMessage());
+        }
+        return 0;
+    }
+
+    private int accent() {
+        return COLORS[color];
+    }
     private int slotNumber = 1;
     private boolean autoWeapon, autoShield, autoCrit, bowAim, shielding;
     private boolean autoTotem, autoXp, refill;
@@ -745,6 +765,15 @@ public class Jarvis implements ClientModInitializer {
             });
             addDrawableChild(search);
             addConfigButtons();
+            addDrawableChild(ButtonWidget.builder(Text.literal(COLOR_NAMES[color]), button -> {
+                color = (color + 1) % COLORS.length;
+                button.setMessage(Text.literal(COLOR_NAMES[color]));
+                try {
+                    Files.writeString(COLOR_FILE, String.valueOf(color));
+                } catch (IOException e) {
+                    System.err.println("Jarvis could not save the color: " + e.getMessage());
+                }
+            }).dimensions(x + 6, y + h - 22, 68, 18).build());
 
             addDrawableChild(ButtonWidget.builder(Text.literal("Fly speed: " + speed), button -> {
                 speed = speed % 10 + 1;
@@ -801,8 +830,8 @@ public class Jarvis implements ClientModInitializer {
         public void render(DrawContext context, int mouseX, int mouseY, float delta) {
             context.fill(x, y, x + w, y + h, 0xF0101018);
             context.fill(x, y, x + 80, y + h, 0xFF171724);
-            context.fill(x, y, x + w, y + 2, 0xFF3FC8E4);
-            context.drawTextWithShadow(textRenderer, "JARVIS", x + 10, y + 11, 0xFF3FC8E4);
+            context.fill(x, y, x + w, y + 2, accent());
+            context.drawTextWithShadow(textRenderer, "JARVIS", x + 10, y + 11, accent());
             context.drawTextWithShadow(textRenderer,
                     "Hello, " + client.player.getName().getString(), x + 86, y + 11, 0xFFFFFFFF);
 
@@ -810,7 +839,7 @@ public class Jarvis implements ClientModInitializer {
                 int top = y + 32 + t * 20;
                 if (t == tab) context.fill(x, top, x + 80, top + 18, 0xFF24394A);
                 context.drawTextWithShadow(textRenderer, TABS[t], x + 10, top + 5,
-                        t == tab ? 0xFF3FC8E4 : 0xFF9999AA);
+                        t == tab ? accent() : 0xFF9999AA);
             }
 
             var list = shown();
@@ -823,7 +852,7 @@ public class Jarvis implements ClientModInitializer {
                 context.fill(c[0], c[1], right, c[1] + 22, hover ? 0xFF2A2A3C : 0xFF1E1E2C);
                 context.drawTextWithShadow(textRenderer, NAMES[i], c[0] + 6, c[1] + 7, 0xFFFFFFFF);
                 context.fill(right - 26, c[1] + 6, right - 6, c[1] + 16,
-                        isOn(i) ? 0xFF3FC8E4 : 0xFF444455);
+                        isOn(i) ? accent() : 0xFF444455);
                 int knob = isOn(i) ? right - 15 : right - 25;
                 context.fill(knob, c[1] + 7, knob + 8, c[1] + 15, 0xFFFFFFFF);
                 if (hover) tip = HELP[i];
