@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "dev.util.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["CameraMixin", "EntityMixin", "KeyboardInputMixin", "LedgeMixin", "ZoomMixin"],
+  "injectors": { "defaultRequire": 1 }
+}
