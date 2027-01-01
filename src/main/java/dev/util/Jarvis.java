@@ -31,6 +31,12 @@ import net.minecraft.util.hit.HitResult;
 import net.minecraft.item.BlockItem;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.world.LightType;
+import net.minecraft.client.gui.Click;
+import net.minecraft.item.Item;
+import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.registry.tag.ItemTags;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.widget.ButtonWidget;
@@ -44,6 +50,18 @@ public class Jarvis implements ClientModInitializer {
 
     private boolean fly, bright, sprint, noFall, aura, step, jump, respawn, hunter, walking, spider;
     private KeyBinding menuKey;
+    private int slotNumber = 1;
+    private boolean autoWeapon, autoShield, autoCrit, bowAim, shielding;
+    private boolean autoTotem, autoXp, refill;
+    private Item lastHeld = Items.AIR;
+    private int lastSlot = -1;
+    private boolean autoFish, autoTorch, autoArmor, autoJump, info, alerts, loaded, recast;
+    private int fishWait;
+    private static final Path SETTINGS_FILE =
+            FabricLoader.getInstance().getConfigDir().resolve("jarvis-settings.txt");
+    public static boolean safeWalk, zoom;
+    private boolean coords;
+    private String deathSpot = "none yet";
     private boolean autoEat, autoTool, autoWalk, eating, autoMine, autoBuild, fastPlace;
     private boolean speedBoost, glide, airJump, jumpHeld;
     private static final Path PASSWORD_FILE =
@@ -89,7 +107,17 @@ public class Jarvis implements ClientModInitializer {
                     fastPlace ? "FastPlace" : null,
                     speedBoost ? "Speed" : null,
                     glide ? "Glide" : null,
-                    airJump ? "AirJump" : null
+                    airJump ? "AirJump" : null,
+                    Cam.freecam ? "Freecam" : null,
+                    Cam.freelook ? "Freelook" : null,
+                    safeWalk ? "SafeWalk" : null,
+                    zoom ? "Zoom" : null,
+                    coords && MinecraftClient.getInstance().player != null
+                            ? "XYZ " + spot(MinecraftClient.getInstance().player) : null,
+                    coords ? "Last death: " + deathSpot : null,
+                    info ? "FPS " + MinecraftClient.getInstance().getCurrentFps() + "  "
+                            + java.time.LocalTime.now().withNano(0) : null,
+                    alerts ? warning(MinecraftClient.getInstance().player) : null
             };
             int y = 4;
             for (String line : lines) {
@@ -108,7 +136,10 @@ public class Jarvis implements ClientModInitializer {
 
     private void tick(MinecraftClient client) {
         ClientPlayerEntity player = client.player;
-        if (player == null) return;
+        if (player == null) {
+            Cam.freecam = Cam.freelook = false;
+            return;
+        }
 
         while (menuKey.wasPressed()) client.setScreen(unlocked ? new Menu() : new Lock());
 
@@ -116,6 +147,7 @@ public class Jarvis implements ClientModInitializer {
         if (stepHeight != null && step) stepHeight.setBaseValue(1.0);
         if (jump) player.addStatusEffect(
                 new StatusEffectInstance(StatusEffects.JUMP_BOOST, 20, 3, false, false));
+        if (player.isDead()) deathSpot = spot(player);
         if (respawn && player.isDead()) player.requestRespawn();
         if (aura && client.currentScreen == null && player.getAttackCooldownProgress(0) >= 1) {
             for (Entity target : client.world.getEntities()) {
@@ -128,6 +160,11 @@ public class Jarvis implements ClientModInitializer {
             }
         }
         pearlCatch(client, player);
+        if (unlocked && !loaded) load(player);
+        extras(client, player);
+        inventoryHelpers(client, player);
+        mobCombat(client, player);
+        moveCamera(client);
         helpers(client, player);
         hunt(client, player);
         crosshairAttack(client, player);
@@ -164,7 +201,9 @@ public class Jarvis implements ClientModInitializer {
                 }
             }
         }
-        if (trigger && player.getAttackCooldownProgress(0) >= 1) {
+        if (trigger && player.getAttackCooldownProgress(0) >= 1
+                && (!autoCrit || (!player.isOnGround() && player.getVelocity().y < 0))) {
+            if (autoCrit) player.setSprinting(false);
             client.interactionManager.attackEntity(player, mob);
             player.swingHand(Hand.MAIN_HAND);
         }
@@ -245,6 +284,219 @@ public class Jarvis implements ClientModInitializer {
         }
     }
 
+    private static String spot(ClientPlayerEntity player) {
+        var pos = player.getBlockPos();
+        return pos.getX() + " " + pos.getY() + " " + pos.getZ();
+    }
+
+    private Path configFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("jarvis-config-" + slotNumber + ".txt");
+    }
+
+    private void save() {
+        saveTo(SETTINGS_FILE);
+    }
+
+    private boolean saveTo(Path file) {
+        StringBuilder data = new StringBuilder().append(speed);
+        for (int i = 0; i < NAMES.length; i++) {
+            if (isOn(i) && i != 21 && i != 22) data.append(',').append(i);
+        }
+        try {
+            Files.writeString(file, data);
+            return true;
+        } catch (IOException e) {
+            System.err.println("Jarvis could not save settings: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private void load(ClientPlayerEntity player) {
+        loaded = true;
+        loadFrom(player, SETTINGS_FILE);
+    }
+
+    private boolean loadFrom(ClientPlayerEntity player, Path file) {
+        if (!Files.exists(file)) return false;
+        try {
+            String[] parts = Files.readString(file).trim().split(",");
+            var wanted = new java.util.HashSet<Integer>();
+            for (int n = 1; n < parts.length; n++) wanted.add(Integer.parseInt(parts[n]));
+            speed = Math.clamp(Integer.parseInt(parts[0]), 1, 10);
+            for (int i = 0; i < NAMES.length; i++) {
+                if (i != 21 && i != 22 && isOn(i) != wanted.contains(i)) toggle(player, i);
+            }
+            save();
+            return true;
+        } catch (IOException | NumberFormatException e) {
+            System.err.println("Jarvis could not load settings: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private String warning(ClientPlayerEntity player) {
+        if (player == null) return null;
+        if (player.getHealth() <= 6) return "LOW HEALTH";
+        var held = player.getMainHandStack();
+        if (held.isDamageable() && held.getMaxDamage() - held.getDamage() <= 10) return "TOOL ALMOST BROKEN";
+        return null;
+    }
+
+    private void extras(MinecraftClient client, ClientPlayerEntity player) {
+        if (client.currentScreen != null) return;
+        var inventory = player.getInventory();
+
+        if (fishWait > 0) fishWait--;
+        if (autoFish && fishWait == 0 && player.getMainHandStack().isOf(Items.FISHING_ROD)) {
+            var hook = player.fishHook;
+            if (recast) {
+                client.interactionManager.interactItem(player, Hand.MAIN_HAND);
+                recast = false;
+                fishWait = 40;
+            } else if (hook != null && hook.isTouchingWater() && hook.getVelocity().y < -0.15) {
+                client.interactionManager.interactItem(player, Hand.MAIN_HAND);
+                recast = true;
+                fishWait = 15;
+            }
+        }
+        if (!autoFish) recast = false;
+
+        var feet = player.getBlockPos();
+        if (autoTorch && player.isOnGround() && player.age % 10 == 0
+                && client.world.getBlockState(feet).isAir()
+                && client.world.getLightLevel(LightType.BLOCK, feet) < 1) {
+            for (int slot = 0; slot < 9; slot++) {
+                if (!inventory.getStack(slot).isOf(Items.TORCH)) continue;
+                int old = inventory.getSelectedSlot();
+                inventory.setSelectedSlot(slot);
+                var floor = feet.down();
+                client.interactionManager.interactBlock(player, Hand.MAIN_HAND, new BlockHitResult(
+                        Vec3d.ofCenter(floor).add(0, 0.5, 0), Direction.UP, floor, false));
+                inventory.setSelectedSlot(old);
+                break;
+            }
+        }
+
+        if (autoArmor && player.age % 10 == 5) {
+            for (int slot = 0; slot < 9; slot++) {
+                var equippable = inventory.getStack(slot).get(DataComponentTypes.EQUIPPABLE);
+                if (equippable == null || equippable.slot().getType() != EquipmentSlot.Type.HUMANOID_ARMOR
+                        || !player.getEquippedStack(equippable.slot()).isEmpty()) continue;
+                int old = inventory.getSelectedSlot();
+                inventory.setSelectedSlot(slot);
+                client.interactionManager.interactItem(player, Hand.MAIN_HAND);
+                inventory.setSelectedSlot(old);
+                break;
+            }
+        }
+    }
+
+    private void inventoryHelpers(MinecraftClient client, ClientPlayerEntity player) {
+        if (client.currentScreen != null) {
+            lastSlot = -1;
+            return;
+        }
+        var inventory = player.getInventory();
+        int sync = player.playerScreenHandler.syncId;
+
+        if (autoTotem && player.age % 5 == 0 && player.getOffHandStack().isEmpty()) {
+            for (int i = 0; i < 36; i++) {
+                if (!inventory.getStack(i).isOf(Items.TOTEM_OF_UNDYING)) continue;
+                // button 40 swaps with the off hand
+                client.interactionManager.clickSlot(sync, i < 9 ? 36 + i : i, 40, SlotActionType.SWAP, player);
+                break;
+            }
+        }
+
+        if (autoXp && player.age % 2 == 0 && player.getMainHandStack().isOf(Items.EXPERIENCE_BOTTLE)) {
+            client.interactionManager.interactItem(player, Hand.MAIN_HAND);
+        }
+
+        int selected = inventory.getSelectedSlot();
+        if (refill && selected == lastSlot && lastHeld != Items.AIR && inventory.getStack(selected).isEmpty()) {
+            for (int i = 9; i < 36; i++) {
+                if (!inventory.getStack(i).isOf(lastHeld)) continue;
+                client.interactionManager.clickSlot(sync, i, selected, SlotActionType.SWAP, player);
+                break;
+            }
+        }
+        lastSlot = selected;
+        lastHeld = inventory.getStack(selected).getItem();
+    }
+
+    private void mobCombat(MinecraftClient client, ClientPlayerEntity player) {
+        if (client.currentScreen != null) return;
+        var inventory = player.getInventory();
+        boolean aimingAtMob = client.targetedEntity instanceof HostileEntity;
+        boolean attacking = aimingAtMob && (trigger || client.options.attackKey.isPressed());
+
+        if (autoWeapon && attacking && !player.getMainHandStack().isOf(Items.MACE)) {
+            int best = -1;
+            for (int slot = 0; slot < 9; slot++) {
+                var stack = inventory.getStack(slot);
+                if (stack.isIn(ItemTags.SWORDS)) {
+                    best = slot;
+                    break;
+                }
+                if (best < 0 && stack.isIn(ItemTags.AXES)) best = slot;
+            }
+            if (best >= 0) inventory.setSelectedSlot(best);
+        }
+
+        if (autoCrit && attacking && player.isOnGround()) player.jump();
+
+        HostileEntity nearest = null;
+        double distance = 40 * 40;
+        for (Entity e : client.world.getEntities()) {
+            if (e instanceof HostileEntity mob && mob.isAlive() && player.canSee(mob)
+                    && player.squaredDistanceTo(mob) < distance) {
+                nearest = mob;
+                distance = player.squaredDistanceTo(mob);
+            }
+        }
+
+        boolean block = autoShield && !eating && nearest != null && distance < 16
+                && player.getOffHandStack().isOf(Items.SHIELD);
+        if (block) client.options.useKey.setPressed(true);
+        else if (shielding) client.options.useKey.setPressed(false);
+        shielding = block;
+
+        if (bowAim && nearest != null && player.isUsingItem() && player.getActiveItem().isOf(Items.BOW)) {
+            double charge = player.getItemUseTime() / 20.0;
+            double speedOfArrow = Math.min((charge * charge + charge * 2) / 3, 1) * 3;
+            double dx = nearest.getX() - player.getX();
+            double dz = nearest.getZ() - player.getZ();
+            double flat = Math.sqrt(dx * dx + dz * dz);
+            double dy = nearest.getBodyY(0.5) - player.getEyeY();
+            double v2 = speedOfArrow * speedOfArrow;
+            double gravity = 0.05;
+            double root = v2 * v2 - gravity * (gravity * flat * flat + 2 * dy * v2);
+            if (root >= 0 && flat > 0.5) {
+                player.setYaw((float) Math.toDegrees(Math.atan2(dz, dx)) - 90);
+                player.setPitch((float) -Math.toDegrees(
+                        Math.atan((v2 - Math.sqrt(root)) / (gravity * flat))));
+            }
+        }
+    }
+
+    private void moveCamera(MinecraftClient client) {
+        Cam.lastPos = Cam.pos;
+        if (!Cam.freecam || client.currentScreen != null) return;
+        var options = client.options;
+        double forward = axis(options.forwardKey, options.backKey);
+        double side = axis(options.leftKey, options.rightKey);
+        double up = axis(options.jumpKey, options.sneakKey);
+        double yaw = Math.toRadians(Cam.yaw);
+        Cam.pos = Cam.pos.add(
+                (-Math.sin(yaw) * forward + Math.cos(yaw) * side) * 0.6,
+                up * 0.6,
+                (Math.cos(yaw) * forward + Math.sin(yaw) * side) * 0.6);
+    }
+
+    private double axis(KeyBinding positive, KeyBinding negative) {
+        return (positive.isPressed() ? 1 : 0) - (negative.isPressed() ? 1 : 0);
+    }
+
     private void pearlCatch(MinecraftClient client, ClientPlayerEntity player) {
         if (pearlRequested) {
             pearlRequested = false;
@@ -311,10 +563,14 @@ public class Jarvis implements ClientModInitializer {
             "MobAura", "Step", "HighJump", "AutoRespawn", "Hunter", "Spider", "TriggerBot", "AutoMace",
             "AutoEat", "AutoTool", "AutoWalk",
             "AutoMine", "AutoBuild", "FastPlace",
-            "Speed", "Glide", "AirJump"};
+            "Speed", "Glide", "AirJump", "Freecam", "Freelook",
+            "SafeWalk", "Zoom", "Coords",
+            "AutoFish", "AutoTorch", "AutoArmor", "AutoJump", "Info", "Alerts",
+            "AutoTotem", "AutoXP", "Refill",
+            "AutoWeapon", "AutoShield", "AutoCrit", "BowAim"};
 
     private boolean isOn(int i) {
-        return new boolean[] {fly, bright, sprint, noFall, aura, step, jump, respawn, hunter, spider, trigger, autoMace, autoEat, autoTool, autoWalk, autoMine, autoBuild, fastPlace, speedBoost, glide, airJump}[i];
+        return new boolean[] {fly, bright, sprint, noFall, aura, step, jump, respawn, hunter, spider, trigger, autoMace, autoEat, autoTool, autoWalk, autoMine, autoBuild, fastPlace, speedBoost, glide, airJump, Cam.freecam, Cam.freelook, safeWalk, zoom, coords, autoFish, autoTorch, autoArmor, autoJump, info, alerts, autoTotem, autoXp, refill, autoWeapon, autoShield, autoCrit, bowAim}[i];
     }
 
     private void toggle(ClientPlayerEntity player, int i) {
@@ -361,6 +617,39 @@ public class Jarvis implements ClientModInitializer {
             }
             case 19 -> glide = !glide;
             case 20 -> airJump = !airJump;
+            case 23 -> safeWalk = !safeWalk;
+            case 24 -> zoom = !zoom;
+            case 25 -> coords = !coords;
+            case 26 -> autoFish = !autoFish;
+            case 27 -> autoTorch = !autoTorch;
+            case 28 -> autoArmor = !autoArmor;
+            case 29 -> {
+                autoJump = !autoJump;
+                MinecraftClient.getInstance().options.getAutoJump().setValue(autoJump);
+            }
+            case 30 -> info = !info;
+            case 31 -> alerts = !alerts;
+            case 32 -> autoTotem = !autoTotem;
+            case 33 -> autoXp = !autoXp;
+            case 34 -> refill = !refill;
+            case 35 -> autoWeapon = !autoWeapon;
+            case 36 -> {
+                autoShield = !autoShield;
+                if (!autoShield && shielding) {
+                    MinecraftClient.getInstance().options.useKey.setPressed(false);
+                    shielding = false;
+                }
+            }
+            case 37 -> autoCrit = !autoCrit;
+            case 38 -> bowAim = !bowAim;
+            case 21, 22 -> {
+                boolean on = !(i == 21 ? Cam.freecam : Cam.freelook);
+                Cam.freecam = on && i == 21;
+                Cam.freelook = on && i == 22;
+                Cam.yaw = player.getYaw();
+                Cam.pitch = player.getPitch();
+                Cam.pos = Cam.lastPos = player.getEyePos();
+            }
             case 13 -> autoTool = !autoTool;
             case 14 -> {
                 autoWalk = !autoWalk;
@@ -368,6 +657,7 @@ public class Jarvis implements ClientModInitializer {
             }
         }
         notify(player, NAMES[i], isOn(i));
+        save();
     }
 
     private class Lock extends Screen {
@@ -407,57 +697,169 @@ public class Jarvis implements ClientModInitializer {
         }
     }
 
+    private static final String[] TABS = {"Combat", "Movement", "Automation", "Visuals"};
+    private static final int[][] GROUPS = {
+            {4, 8, 10, 11, 32, 35, 36, 37, 38},
+            {0, 2, 3, 5, 6, 9, 14, 18, 19, 20, 23, 29},
+            {7, 12, 13, 15, 16, 17, 26, 27, 28, 33, 34},
+            {1, 21, 22, 24, 25, 30, 31}};
+    private static final String[] HELP = {
+            "Creative-style flying", "See in the dark", "Sprints while walking forward",
+            "Blocks fall damage", "Attacks close hostile mobs", "Walk up full blocks", "Jump higher",
+            "Respawns when you die", "Chases hostile mobs", "Climb walls",
+            "Hits hostile mobs under your crosshair", "Mace smash on mobs while falling",
+            "Eats when hungry", "Picks your fastest tool", "Keeps walking", "Holds the mine button",
+            "Places blocks under you", "Places blocks every tick", "Move faster", "Fall slowly",
+            "Jump in mid-air", "Fly the camera around", "Look around while walking",
+            "Stops you at edges", "Zooms the view", "Shows position and last death",
+            "Casts and reels for you", "Places torches in the dark", "Fills empty armor slots",
+            "Jumps up blocks automatically", "Shows FPS and time", "Low health and tool warnings",
+            "Moves a totem to your off hand", "Throws held XP bottles", "Refills an emptied hotbar slot",
+            "Draws your sword or axe on mobs", "Raises your shield near mobs",
+            "Jumps for critical hits on mobs", "Aims your bow at mobs"};
+
+    private int tab, scroll;
+    private String query = "";
+
     private class Menu extends Screen {
+        private int x, y, w, h;
+
         Menu() {
             super(Text.literal("Jarvis"));
         }
 
-        private static final String[] CATEGORIES = {"Combat", "Movement", "Player", "Render", "More"};
-        private static final int[][] MODS = {{4, 8, 10, 11}, {0, 2, 3, 5, 6, 9, 14}, {7, 12, 13, 15, 16, 17}, {1}, {18, 19, 20}};
-
-        private int columnWidth() {
-            return Math.min(100, (width - 10) / 5);
-        }
-
         @Override
         protected void init() {
-            addExtras();
-            int w = columnWidth();
-            for (int c = 0; c < MODS.length; c++) {
-                for (int row = 0; row < MODS[c].length; row++) {
-                    int index = MODS[c][row];
-                    addDrawableChild(ButtonWidget.builder(label(index), button -> {
-                        toggle(client.player, index);
-                        button.setMessage(label(index));
-                    }).dimensions(5 + c * w, 46 + row * 20, w - 4, 18).build());
-                }
-            }
-        }
+            w = Math.min(420, width - 10);
+            h = Math.min(230, height - 10);
+            x = (width - w) / 2;
+            y = (height - h) / 2;
 
-        private void addExtras() {
+            var search = new TextFieldWidget(textRenderer, x + w - 126, y + 6, 120, 16,
+                    Text.literal("Search"));
+            search.setText(query);
+            search.setPlaceholder(Text.literal("Search..."));
+            search.setChangedListener(text -> {
+                query = text;
+                scroll = 0;
+            });
+            addDrawableChild(search);
+            addConfigButtons();
+
             addDrawableChild(ButtonWidget.builder(Text.literal("Fly speed: " + speed), button -> {
                 speed = speed % 10 + 1;
+                save();
                 button.setMessage(Text.literal("Fly speed: " + speed));
-            }).dimensions(width / 2 - 105, height - 28, 100, 20).build());
+            }).dimensions(x + 86, y + h - 22, 100, 18).build());
             addDrawableChild(ButtonWidget.builder(Text.literal("Pearl catch"), button -> {
                 pearlRequested = true;
                 client.setScreen(null);
-            }).dimensions(width / 2 + 5, height - 28, 100, 20).build());
+            }).dimensions(x + 190, y + h - 22, 100, 18).build());
+        }
+
+        private void addConfigButtons() {
+            addDrawableChild(ButtonWidget.builder(Text.literal("Config " + slotNumber), button -> {
+                slotNumber = slotNumber % 3 + 1;
+                button.setMessage(Text.literal("Config " + slotNumber));
+            }).dimensions(x + 294, y + h - 22, 52, 18).build());
+            addDrawableChild(ButtonWidget.builder(Text.literal("Save"), button -> {
+                boolean ok = saveTo(configFile());
+                button.setMessage(Text.literal(ok ? "Saved" : "Failed"));
+            }).dimensions(x + 348, y + h - 22, 34, 18).build());
+            addDrawableChild(ButtonWidget.builder(Text.literal("Load"), button -> {
+                if (loadFrom(client.player, configFile())) client.setScreen(new Menu());
+                else button.setMessage(Text.literal("Empty"));
+            }).dimensions(x + 384, y + h - 22, 34, 18).build());
+        }
+
+        // the search box looks through every category
+        private java.util.List<Integer> shown() {
+            var list = new java.util.ArrayList<Integer>();
+            if (query.isBlank()) {
+                for (int i : GROUPS[tab]) list.add(i);
+            } else {
+                for (int i = 0; i < NAMES.length; i++) {
+                    if (NAMES[i].toLowerCase().contains(query.toLowerCase())) list.add(i);
+                }
+            }
+            return list;
+        }
+
+        private int rows() {
+            return (h - 56) / 24;
+        }
+
+        private int cardWidth() {
+            return (w - 92) / 2;
+        }
+
+        private int[] card(int n) {
+            return new int[] {x + 86 + (n % 2) * (cardWidth() + 4), y + 30 + (n / 2) * 24};
         }
 
         @Override
         public void render(DrawContext context, int mouseX, int mouseY, float delta) {
-            super.render(context, mouseX, mouseY, delta);
-            int w = columnWidth();
-            for (int c = 0; c < CATEGORIES.length; c++) {
-                context.fill(5 + c * w, 28, 1 + (c + 1) * w, 43, 0xFF7B3FE4);
-                context.drawCenteredTextWithShadow(textRenderer, CATEGORIES[c],
-                        3 + c * w + w / 2, 32, 0xFFFFFFFF);
+            context.fill(x, y, x + w, y + h, 0xF0101018);
+            context.fill(x, y, x + 80, y + h, 0xFF171724);
+            context.fill(x, y, x + w, y + 2, 0xFF3FC8E4);
+            context.drawTextWithShadow(textRenderer, "JARVIS", x + 10, y + 11, 0xFF3FC8E4);
+            context.drawTextWithShadow(textRenderer,
+                    "Hello, " + client.player.getName().getString(), x + 86, y + 11, 0xFFFFFFFF);
+
+            for (int t = 0; t < TABS.length; t++) {
+                int top = y + 32 + t * 20;
+                if (t == tab) context.fill(x, top, x + 80, top + 18, 0xFF24394A);
+                context.drawTextWithShadow(textRenderer, TABS[t], x + 10, top + 5,
+                        t == tab ? 0xFF3FC8E4 : 0xFF9999AA);
             }
+
+            var list = shown();
+            String tip = null;
+            for (int n = 0; n < rows() * 2 && scroll * 2 + n < list.size(); n++) {
+                int i = list.get(scroll * 2 + n);
+                int[] c = card(n);
+                int right = c[0] + cardWidth();
+                boolean hover = mouseX >= c[0] && mouseX < right && mouseY >= c[1] && mouseY < c[1] + 22;
+                context.fill(c[0], c[1], right, c[1] + 22, hover ? 0xFF2A2A3C : 0xFF1E1E2C);
+                context.drawTextWithShadow(textRenderer, NAMES[i], c[0] + 6, c[1] + 7, 0xFFFFFFFF);
+                context.fill(right - 26, c[1] + 6, right - 6, c[1] + 16,
+                        isOn(i) ? 0xFF3FC8E4 : 0xFF444455);
+                int knob = isOn(i) ? right - 15 : right - 25;
+                context.fill(knob, c[1] + 7, knob + 8, c[1] + 15, 0xFFFFFFFF);
+                if (hover) tip = HELP[i];
+            }
+
+            super.render(context, mouseX, mouseY, delta);
+            if (tip != null) context.drawTooltip(textRenderer, Text.literal(tip), mouseX, mouseY);
         }
 
-        private Text label(int i) {
-            return Text.literal((isOn(i) ? "§a" : "§7") + NAMES[i]);
+        @Override
+        public boolean mouseClicked(Click click, boolean doubled) {
+            double mx = click.x(), my = click.y();
+            for (int t = 0; t < TABS.length; t++) {
+                int top = y + 32 + t * 20;
+                if (mx >= x && mx < x + 80 && my >= top && my < top + 18) {
+                    tab = t;
+                    scroll = 0;
+                    return true;
+                }
+            }
+            var list = shown();
+            for (int n = 0; n < rows() * 2 && scroll * 2 + n < list.size(); n++) {
+                int[] c = card(n);
+                if (mx >= c[0] && mx < c[0] + cardWidth() && my >= c[1] && my < c[1] + 22) {
+                    toggle(client.player, list.get(scroll * 2 + n));
+                    return true;
+                }
+            }
+            return super.mouseClicked(click, doubled);
+        }
+
+        @Override
+        public boolean mouseScrolled(double mx, double my, double horizontal, double vertical) {
+            int max = Math.max(0, (shown().size() + 1) / 2 - rows());
+            scroll = Math.clamp(scroll - (int) Math.signum(vertical), 0, max);
+            return true;
         }
 
         @Override
