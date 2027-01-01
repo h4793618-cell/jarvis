@@ -37,6 +37,11 @@ import net.minecraft.client.gui.Click;
 import net.minecraft.item.Item;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.registry.tag.ItemTags;
+import net.minecraft.registry.Registries;
+import net.minecraft.block.Blocks;
+import net.minecraft.block.CropBlock;
+import net.minecraft.client.input.KeyInput;
+import net.minecraft.util.math.BlockPos;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.widget.ButtonWidget;
@@ -50,6 +55,14 @@ public class Jarvis implements ClientModInitializer {
 
     private boolean fly, bright, sprint, noFall, aura, step, jump, respawn, hunter, walking, spider;
     private KeyBinding menuKey;
+    private boolean autoFarm;
+    private final java.util.List<BlockPos> waypoints = new java.util.ArrayList<>();
+    private final java.util.Deque<BlockPos> shelter = new java.util.ArrayDeque<>();
+    private static final Path BINDS_FILE =
+            FabricLoader.getInstance().getConfigDir().resolve("jarvis-binds.txt");
+    private final int[] binds = savedBinds();
+    private final boolean[] bindHeld = new boolean[64];
+    private int listening = -1;
     private static final String[] COLOR_NAMES = {"Blue", "Purple", "Red", "Pink", "Green", "Orange"};
     private static final int[] COLORS = {0xFF3FC8E4, 0xFF9B5DE5, 0xFFE5484D, 0xFFFF5FA2, 0xFF46C46E, 0xFFF59E42};
     private static final Path COLOR_FILE =
@@ -137,7 +150,8 @@ public class Jarvis implements ClientModInitializer {
                     coords ? "Last death: " + deathSpot : null,
                     info ? "FPS " + MinecraftClient.getInstance().getCurrentFps() + "  "
                             + java.time.LocalTime.now().withNano(0) : null,
-                    alerts ? warning(MinecraftClient.getInstance().player) : null
+                    alerts ? warning(MinecraftClient.getInstance().player) : null,
+                    spotLine(0), spotLine(1), spotLine(2), spotLine(3), spotLine(4)
             };
             int y = 4;
             for (String line : lines) {
@@ -184,6 +198,7 @@ public class Jarvis implements ClientModInitializer {
         extras(client, player);
         inventoryHelpers(client, player);
         mobCombat(client, player);
+        extraTools(client, player);
         moveCamera(client);
         helpers(client, player);
         hunt(client, player);
@@ -499,6 +514,139 @@ public class Jarvis implements ClientModInitializer {
         }
     }
 
+    private static int[] savedBinds() {
+        int[] saved = new int[64];
+        try {
+            if (Files.exists(BINDS_FILE)) {
+                String[] parts = Files.readString(BINDS_FILE).trim().split(",");
+                for (int i = 0; i < Math.min(parts.length, 64); i++) saved[i] = Integer.parseInt(parts[i]);
+            }
+        } catch (IOException | NumberFormatException e) {
+            System.err.println("Jarvis could not load keybinds: " + e.getMessage());
+        }
+        return saved;
+    }
+
+    private void saveBinds() {
+        var data = new StringBuilder();
+        for (int code : binds) data.append(code).append(',');
+        try {
+            Files.writeString(BINDS_FILE, data);
+        } catch (IOException e) {
+            System.err.println("Jarvis could not save keybinds: " + e.getMessage());
+        }
+    }
+
+    private String spotLine(int n) {
+        var player = MinecraftClient.getInstance().player;
+        if (player == null || n >= waypoints.size()) return null;
+        var target = waypoints.get(n);
+        double dx = target.getX() + 0.5 - player.getX();
+        double dz = target.getZ() + 0.5 - player.getZ();
+        double turn = Math.toDegrees(Math.atan2(dz, dx)) - 90 - player.getYaw();
+        turn = ((turn % 360) + 540) % 360 - 180;
+        String way = Math.abs(turn) < 45 ? "ahead" : Math.abs(turn) > 135 ? "behind"
+                : turn > 0 ? "right" : "left";
+        return "Spot " + (n + 1) + ": " + (int) Math.sqrt(dx * dx + dz * dz) + "m " + way
+                + " (y " + target.getY() + ")";
+    }
+
+    private void extraTools(MinecraftClient client, ClientPlayerEntity player) {
+        if (client.currentScreen != null) return;
+
+        for (int i = 0; unlocked && i < NAMES.length; i++) {
+            boolean down = binds[i] > 0 && InputUtil.isKeyPressed(client.getWindow(), binds[i]);
+            if (down && !bindHeld[i]) toggle(player, i);
+            bindHeld[i] = down;
+        }
+
+        if (!shelter.isEmpty() && player.age % 3 == 0) {
+            if (player.getMainHandStack().getItem() instanceof BlockItem) {
+                placeAt(client, player, shelter.poll());
+            } else {
+                shelter.clear();
+                player.sendMessage(Text.literal("Shelter stopped: hold blocks"), true);
+            }
+        }
+
+        if (!autoFarm || player.age % 4 != 0) return;
+        var seed = player.getMainHandStack();
+        boolean hasSeed = seed.isOf(Items.WHEAT_SEEDS) || seed.isOf(Items.CARROT)
+                || seed.isOf(Items.POTATO) || seed.isOf(Items.BEETROOT_SEEDS);
+        var feet = player.getBlockPos();
+        for (BlockPos pos : BlockPos.iterate(feet.add(-3, -1, -3), feet.add(3, 1, 3))) {
+            var state = client.world.getBlockState(pos);
+            if (state.getBlock() instanceof CropBlock crop && crop.isMature(state)) {
+                client.interactionManager.attackBlock(pos.toImmutable(), Direction.UP);
+                player.swingHand(Hand.MAIN_HAND);
+                return;
+            }
+            if (hasSeed && state.isOf(Blocks.FARMLAND) && client.world.getBlockState(pos.up()).isAir()) {
+                var ground = pos.toImmutable();
+                client.interactionManager.interactBlock(player, Hand.MAIN_HAND, new BlockHitResult(
+                        Vec3d.ofCenter(ground).add(0, 0.5, 0), Direction.UP, ground, false));
+                return;
+            }
+        }
+    }
+
+    private void placeAt(MinecraftClient client, ClientPlayerEntity player, BlockPos pos) {
+        if (!client.world.getBlockState(pos).isReplaceable()) return;
+        for (Direction direction : Direction.values()) {
+            var neighbor = pos.offset(direction);
+            if (client.world.getBlockState(neighbor).isReplaceable()) continue;
+            var side = direction.getOpposite();
+            var point = Vec3d.ofCenter(neighbor).add(
+                    side.getOffsetX() * 0.5, side.getOffsetY() * 0.5, side.getOffsetZ() * 0.5);
+            client.interactionManager.interactBlock(player, Hand.MAIN_HAND,
+                    new BlockHitResult(point, side, neighbor, false));
+            player.swingHand(Hand.MAIN_HAND);
+            return;
+        }
+    }
+
+    private void planShelter(ClientPlayerEntity player) {
+        var feet = player.getBlockPos();
+        shelter.clear();
+        for (int y = 0; y < 2; y++) {
+            for (int x = -2; x <= 2; x++) {
+                for (int z = -2; z <= 2; z++) {
+                    boolean wall = Math.max(Math.abs(x), Math.abs(z)) == 2;
+                    boolean door = x == 0 && z == 2;
+                    if (wall && !door) shelter.add(feet.add(x, y, z));
+                }
+            }
+        }
+        // roof from the outside in, so each block has a neighbour to attach to
+        for (int ring = 2; ring >= 0; ring--) {
+            for (int x = -ring; x <= ring; x++) {
+                for (int z = -ring; z <= ring; z++) {
+                    if (Math.max(Math.abs(x), Math.abs(z)) == ring) shelter.add(feet.add(x, 2, z));
+                }
+            }
+        }
+    }
+
+    // sorts the 27 main inventory slots by item name, empty slots last
+    private void sortInventory(ClientPlayerEntity player) {
+        var inventory = player.getInventory();
+        int sync = player.playerScreenHandler.syncId;
+        var clicks = MinecraftClient.getInstance().interactionManager;
+        java.util.function.IntFunction<String> key = slot -> inventory.getStack(slot).isEmpty()
+                ? "~" : Registries.ITEM.getId(inventory.getStack(slot).getItem()).toString();
+        for (int a = 9; a < 35; a++) {
+            int best = a;
+            for (int b = a + 1; b < 36; b++) {
+                if (key.apply(b).compareTo(key.apply(best)) < 0) best = b;
+            }
+            if (best == a) continue;
+            // three swaps through hotbar slot 1 exchange two inventory slots
+            for (int slot : new int[] {a, best, a}) {
+                clicks.clickSlot(sync, slot, 0, SlotActionType.SWAP, player);
+            }
+        }
+    }
+
     private void moveCamera(MinecraftClient client) {
         Cam.lastPos = Cam.pos;
         if (!Cam.freecam || client.currentScreen != null) return;
@@ -587,10 +735,10 @@ public class Jarvis implements ClientModInitializer {
             "SafeWalk", "Zoom", "Coords",
             "AutoFish", "AutoTorch", "AutoArmor", "AutoJump", "Info", "Alerts",
             "AutoTotem", "AutoXP", "Refill",
-            "AutoWeapon", "AutoShield", "AutoCrit", "BowAim"};
+            "AutoWeapon", "AutoShield", "AutoCrit", "BowAim", "AutoFarm"};
 
     private boolean isOn(int i) {
-        return new boolean[] {fly, bright, sprint, noFall, aura, step, jump, respawn, hunter, spider, trigger, autoMace, autoEat, autoTool, autoWalk, autoMine, autoBuild, fastPlace, speedBoost, glide, airJump, Cam.freecam, Cam.freelook, safeWalk, zoom, coords, autoFish, autoTorch, autoArmor, autoJump, info, alerts, autoTotem, autoXp, refill, autoWeapon, autoShield, autoCrit, bowAim}[i];
+        return new boolean[] {fly, bright, sprint, noFall, aura, step, jump, respawn, hunter, spider, trigger, autoMace, autoEat, autoTool, autoWalk, autoMine, autoBuild, fastPlace, speedBoost, glide, airJump, Cam.freecam, Cam.freelook, safeWalk, zoom, coords, autoFish, autoTorch, autoArmor, autoJump, info, alerts, autoTotem, autoXp, refill, autoWeapon, autoShield, autoCrit, bowAim, autoFarm}[i];
     }
 
     private void toggle(ClientPlayerEntity player, int i) {
@@ -662,6 +810,7 @@ public class Jarvis implements ClientModInitializer {
             }
             case 37 -> autoCrit = !autoCrit;
             case 38 -> bowAim = !bowAim;
+            case 39 -> autoFarm = !autoFarm;
             case 21, 22 -> {
                 boolean on = !(i == 21 ? Cam.freecam : Cam.freelook);
                 Cam.freecam = on && i == 21;
@@ -721,7 +870,7 @@ public class Jarvis implements ClientModInitializer {
     private static final int[][] GROUPS = {
             {4, 8, 10, 11, 32, 35, 36, 37, 38},
             {0, 2, 3, 5, 6, 9, 14, 18, 19, 20, 23, 29},
-            {7, 12, 13, 15, 16, 17, 26, 27, 28, 33, 34},
+            {7, 12, 13, 15, 16, 17, 26, 27, 28, 33, 34, 39},
             {1, 21, 22, 24, 25, 30, 31}};
     private static final String[] HELP = {
             "Creative-style flying", "See in the dark", "Sprints while walking forward",
@@ -736,7 +885,8 @@ public class Jarvis implements ClientModInitializer {
             "Jumps up blocks automatically", "Shows FPS and time", "Low health and tool warnings",
             "Moves a totem to your off hand", "Throws held XP bottles", "Refills an emptied hotbar slot",
             "Draws your sword or axe on mobs", "Raises your shield near mobs",
-            "Jumps for critical hits on mobs", "Aims your bow at mobs"};
+            "Jumps for critical hits on mobs", "Aims your bow at mobs",
+            "Harvests and replants crops"};
 
     private int tab, scroll;
     private String query = "";
@@ -765,6 +915,7 @@ public class Jarvis implements ClientModInitializer {
             });
             addDrawableChild(search);
             addConfigButtons();
+            addToolButtons();
             addDrawableChild(ButtonWidget.builder(Text.literal(COLOR_NAMES[color]), button -> {
                 color = (color + 1) % COLORS.length;
                 button.setMessage(Text.literal(COLOR_NAMES[color]));
@@ -799,6 +950,36 @@ public class Jarvis implements ClientModInitializer {
                 if (loadFrom(client.player, configFile())) client.setScreen(new Menu());
                 else button.setMessage(Text.literal("Empty"));
             }).dimensions(x + 384, y + h - 22, 34, 18).build());
+        }
+
+        private void addTool(String label, int row, Runnable action) {
+            addDrawableChild(ButtonWidget.builder(Text.literal(label), button -> action.run())
+                    .dimensions(x + 6, y + 116 + row * 18, 68, 16).build());
+        }
+
+        private void addToolButtons() {
+            addTool("Mark spot", 0, () -> {
+                if (waypoints.size() == 5) waypoints.remove(0);
+                waypoints.add(client.player.getBlockPos());
+            });
+            addTool("Clear spots", 1, waypoints::clear);
+            addTool("Sort items", 2, () -> sortInventory(client.player));
+            addTool("Shelter", 3, () -> {
+                planShelter(client.player);
+                client.setScreen(null);
+            });
+        }
+
+        @Override
+        public boolean keyPressed(KeyInput input) {
+            if (listening < 0) return super.keyPressed(input);
+            int code = input.key();
+            boolean clear = code == GLFW.GLFW_KEY_ESCAPE || code == GLFW.GLFW_KEY_RIGHT_SHIFT;
+            binds[listening] = clear ? 0 : code;
+            bindHeld[listening] = !clear;
+            listening = -1;
+            saveBinds();
+            return true;
         }
 
         // the search box looks through every category
@@ -850,7 +1031,12 @@ public class Jarvis implements ClientModInitializer {
                 int right = c[0] + cardWidth();
                 boolean hover = mouseX >= c[0] && mouseX < right && mouseY >= c[1] && mouseY < c[1] + 22;
                 context.fill(c[0], c[1], right, c[1] + 22, hover ? 0xFF2A2A3C : 0xFF1E1E2C);
-                context.drawTextWithShadow(textRenderer, NAMES[i], c[0] + 6, c[1] + 7, 0xFFFFFFFF);
+                String label = listening == i ? "Press a key..." : NAMES[i];
+                if (listening != i && binds[i] > 0) {
+                    label += " [" + InputUtil.Type.KEYSYM.createFromCode(binds[i])
+                            .getLocalizedText().getString() + "]";
+                }
+                context.drawTextWithShadow(textRenderer, label, c[0] + 6, c[1] + 7, 0xFFFFFFFF);
                 context.fill(right - 26, c[1] + 6, right - 6, c[1] + 16,
                         isOn(i) ? accent() : 0xFF444455);
                 int knob = isOn(i) ? right - 15 : right - 25;
@@ -877,7 +1063,8 @@ public class Jarvis implements ClientModInitializer {
             for (int n = 0; n < rows() * 2 && scroll * 2 + n < list.size(); n++) {
                 int[] c = card(n);
                 if (mx >= c[0] && mx < c[0] + cardWidth() && my >= c[1] && my < c[1] + 22) {
-                    toggle(client.player, list.get(scroll * 2 + n));
+                    if (click.button() == 1) listening = list.get(scroll * 2 + n);
+                    else toggle(client.player, list.get(scroll * 2 + n));
                     return true;
                 }
             }
